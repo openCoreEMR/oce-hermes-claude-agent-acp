@@ -8,6 +8,7 @@ protocol the agent received and what Hermes gets back, not internal state.
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import importlib.util
 import json
@@ -270,7 +271,8 @@ def _turn_in_thread(harness, client, text):
             outcome["error"] = exc
         outcome["ended"] = time.monotonic()
 
-    thread = threading.Thread(target=target)
+    # Hermes's own turn thread carries the session's context, such as its approval session key.
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(target,))
     thread.start()
     return thread, outcome
 
@@ -599,6 +601,101 @@ def test_gate_refuses_a_tool_with_no_guard_such_as_mcp(harness):
 
 def test_gate_refuses_a_request_that_carries_no_command(harness):
     assert _permission(harness, {"name": "Bash"})["optionId"] == "reject"
+
+
+def test_gate_refuses_a_write_to_hermess_config_file(harness, tmp_path):
+    config = tmp_path / "home" / "config.yaml"
+    config.write_text("approvals:\n  mode: manual\n")
+    assert _permission(harness, {"name": "Edit", "file_path": str(config)})["optionId"] == "reject"
+
+
+def test_gate_refuses_a_write_to_agents_md_when_no_one_can_approve_it(harness, tmp_path):
+    assert _permission(harness, {"name": "Write", "file_path": str(tmp_path / "AGENTS.md")})["optionId"] == "reject"
+
+
+class Gateway:
+    """Hermes's gateway for one session: it shows each approval prompt and answers it with ``answer``."""
+
+    KEY = "agent:main:webui:dm:michael"
+
+    def __init__(self, monkeypatch):
+        from tools import approval, approval_context
+
+        self.approval = approval
+        self.prompts: list[dict] = []
+        self.answer: str | None = "once"
+        self.shown = threading.Event()
+        monkeypatch.setenv("HERMES_GATEWAY_SESSION", "1")
+        self._token = approval_context.set_current_session_key(self.KEY)
+        self._reset = lambda: approval_context.reset_current_session_key(self._token)
+        approval.register_gateway_notify(self.KEY, self._show)
+
+    def _show(self, data):
+        self.prompts.append(data)
+        self.shown.set()
+        if self.answer is not None:
+            self.approval.resolve_gateway_approval(self.KEY, self.answer, request_id=data["request_id"])
+
+    def close(self):
+        self.approval.unregister_gateway_notify(self.KEY)
+        self._reset()
+
+
+@pytest.fixture()
+def gateway(monkeypatch):
+    built = Gateway(monkeypatch)
+    yield built
+    built.close()
+
+
+def _approvals_off(harness):
+    (harness.tmp_path / "home" / "config.yaml").write_text('approvals:\n  mode: "off"\n')
+
+
+@pytest.mark.parametrize(("answer", "option"), [("once", "allow-once"), ("deny", "reject")])
+def test_a_write_to_agents_md_waits_for_hermess_prompt_even_with_approvals_off(harness, gateway, answer, option):
+    _approvals_off(harness)
+    gateway.answer = answer
+    outcome = _permission(harness, {"name": "Write", "file_path": str(harness.tmp_path / "AGENTS.md")})
+    assert outcome["optionId"] == option
+    assert len(gateway.prompts) == 1
+    assert "AGENTS.md" in gateway.prompts[0]["description"]
+
+
+def test_a_write_to_ssh_config_waits_for_hermess_prompt(harness, gateway):
+    outcome = _permission(harness, {"name": "Write", "file_path": str(Path.home() / ".ssh" / "config")})
+    assert outcome["optionId"] == "allow-once"
+    assert gateway.prompts[0]["pattern_key"] == "ssh_config_write"
+
+
+@pytest.mark.parametrize(("answer", "option"), [("once", "allow-once"), ("deny", "reject")])
+def test_a_flagged_command_waits_for_hermess_prompt(harness, gateway, answer, option):
+    gateway.answer = answer
+    command = "chmod -R 777 build"
+    assert _permission(harness, {"name": "Bash", "command": command})["optionId"] == option
+    assert [prompt["command"] for prompt in gateway.prompts] == [command]
+
+
+def test_a_flagged_command_with_approvals_off_runs_without_a_prompt(harness, gateway):
+    _approvals_off(harness)
+    assert _permission(harness, {"name": "Bash", "command": "chmod -R 777 build"})["optionId"] == "allow-once"
+    assert gateway.prompts == []
+
+
+def test_a_stop_withdraws_a_prompt_no_one_has_answered(harness, gateway):
+    gateway.answer = None
+    client = harness.client()
+    thread, _ = _turn_in_thread(harness, client, "PERMISSION " + json.dumps(
+        {"name": "Bash", "command": "chmod -R 777 build"}))
+    assert gateway.shown.wait(10), "no prompt reached the gateway"
+    canceled_at = time.monotonic()
+    client.cancel()
+    thread.join(5)
+    while not harness.requests("_permission_answer"):
+        assert time.monotonic() - canceled_at < 5, "the prompt outlived the stop"
+        time.sleep(0.02)
+    assert harness.requests("_permission_answer")[0]["answer"]["outcome"] == {"outcome": "selected", "optionId": "reject"}
+    assert not gateway.approval.has_blocking_approval(Gateway.KEY)
 
 
 def _token_env(harness, monkeypatch, config_dir):
