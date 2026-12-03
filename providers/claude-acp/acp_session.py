@@ -44,7 +44,7 @@ from .acp_format import (
     system_append,
     tool_specs,
 )
-from .acp_gate import GATED_TOOLS, permission_outcome, stopped_outcome
+from .acp_gate import GATED_TOOLS, permission_outcome, release, stopped_outcome, withdraw
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +161,8 @@ class AdapterSession:
         self._stop_lock = threading.Lock()
         self._stopped = False
         self._stops = 0
+        # Threads deciding a permission, which may be waiting on a person.
+        self._deciding: set[int] = set()
         self._drop_updates_until = 0.0
         self._dropping = False
         self._between_lock = threading.Lock()
@@ -298,12 +300,22 @@ class AdapterSession:
             self._write(response)
             return
         params = message.get("params") or {}
-        stops = self._stops
         outcome = None
-        if not self._stopped:
-            tool_call = params.get("toolCall")
-            call_id = tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
-            outcome = permission_outcome(params, self._tool_names.get(str(call_id), ""), self.launch.cwd)
+        thread_id = threading.get_ident()
+        with self._stop_lock:
+            stops = self._stops
+            deciding = not self._stopped
+            if deciding:
+                self._deciding.add(thread_id)
+        if deciding:
+            try:
+                tool_call = params.get("toolCall")
+                call_id = tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
+                outcome = permission_outcome(params, self._tool_names.get(str(call_id), ""), self.launch.cwd)
+            finally:
+                with self._stop_lock:
+                    self._deciding.discard(thread_id)
+                release()
         with self._stop_lock:
             # A background task that ends after a stop wakes Claude Code, and
             # it picks up the stopped plan on its own. Nothing runs until
@@ -693,6 +705,9 @@ class AdapterSession:
             self._stopped = True
             self._stops += 1
             self._dropping = True
+            # A prompt left open after a stop would hold the person's attention for nothing.
+            for thread_id in self._deciding:
+                withdraw(thread_id)
             self._write({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.acp_id}})
         threading.Thread(target=self._reap, args=(turn,), daemon=True, name="claude-acp-reap").start()
 

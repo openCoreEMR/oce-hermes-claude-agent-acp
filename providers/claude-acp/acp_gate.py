@@ -3,7 +3,12 @@
 Claude Code asks through ``session/request_permission``. The session forces
 that question for every tool Hermes has a guard for (see ``GATED_TOOLS``), so
 each call lands here and meets the guard Hermes's own tool would meet: shell
-commands go to ``check_all_command_guards``, file tools to ``agent.file_safety``.
+commands go to ``check_all_command_guards``, reads to ``agent.file_safety``,
+and writes to that and the guards Hermes's ``patch`` tool runs.
+
+A call those guards hold for a person waits here, on the request's own thread,
+for Hermes's approval prompt, and is refused when nobody can answer one. A stop
+withdraws the prompt (see ``withdraw``).
 
 Anything without a guard is refused. That covers MCP tools, so no tool call
 runs without a decision. Only one-shot options are ever selected:
@@ -16,11 +21,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from agent.file_safety import (
-    get_read_block_error,
-    get_write_denied_error,
-    is_write_approval_required,
-)
+from agent.file_safety import get_read_block_error, get_write_denied_error
 
 logger = logging.getLogger(__name__)
 
@@ -71,11 +72,12 @@ def _write_allowed(raw_input: dict[str, Any], cwd: str) -> tuple[bool, str]:
     denied = get_write_denied_error(path)
     if denied:
         return False, denied
-    # Hermes's file tools hold these for a human. This bridge has no card to
-    # hold them on, so it refuses them as those tools do with no human present.
-    if is_write_approval_required(path):
-        return False, f"{path} requires interactive approval"
-    return True, path
+    from tools.file_tools import _write_precheck_error
+
+    # Hermes's own chain: it refuses its config file, and holds instruction
+    # files such as AGENTS.md, ~/.ssh/config, and shell rc files for a person.
+    blocked = _write_precheck_error([path], [path], "default", False)
+    return blocked is None, blocked or path
 
 
 def tool_call_allowed(tool_call: Any, name: str, cwd: str) -> tuple[bool, str]:
@@ -97,6 +99,20 @@ def tool_call_allowed(tool_call: Any, name: str, cwd: str) -> tuple[bool, str]:
     if name in _UNGATED_TOOLS:
         return True, name
     return False, f"no Hermes guard for tool {name or tool_call.get('title')!r}"
+
+
+def withdraw(thread_id: int) -> None:
+    """End the approval wait on ``thread_id``, as Hermes's ``/stop`` ends one on its own thread."""
+    from tools.interrupt import set_interrupt
+
+    set_interrupt(True, thread_id, reason="the turn was stopped")
+
+
+def release() -> None:
+    """Clear a withdrawal on this thread before it exits: Python reuses thread ids."""
+    from tools.interrupt import set_interrupt
+
+    set_interrupt(False)
 
 
 def _option_id(options: Any, kind: str) -> str | None:
