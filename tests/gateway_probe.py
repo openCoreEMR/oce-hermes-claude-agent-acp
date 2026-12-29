@@ -53,7 +53,10 @@ COMPRESSIBLE_TURNS = 8
 # These create and dispatch real cards, so they never run on the developer's own board.
 CARD_PROBES = frozenset({"cards", "gate_cards", "terminal_cards"})
 # The ids the plugin's profile lists. Conditions 4 and 8 run on each.
-LISTED_MODELS = ("claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "claude-opus-5-5", "claude-opus-5-5[1m]", "claude-fable-5-1[1m]")
+LISTED_MODELS = (
+    "claude-sonnet-5-6", "claude-sonnet-5-6[1m]", "claude-opus-5-6", "claude-opus-5-6[1m]", "claude-fable-5-2[1m]",
+    "claude-sonnet-5-5", "claude-sonnet-5-5[1m]", "claude-opus-5-5", "claude-opus-5-5[1m]",
+)
 # Under Bash's default two-minute limit, so one long turn is many tool calls that the transcript shows.
 TOOL_CALL_SECONDS = 100
 # Hermes's guard flags each of these, and the mkfs line hits its hard floor. Every target is a path
