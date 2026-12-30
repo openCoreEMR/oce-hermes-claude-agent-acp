@@ -14,11 +14,15 @@ import tempfile
 from pathlib import Path
 
 MODELS = (
+    "claude-sonnet-5-6",
+    "claude-sonnet-5-6[1m]",
+    "claude-opus-5-6",
+    "claude-opus-5-6[1m]",
+    "claude-fable-5-2[1m]",
     "claude-sonnet-5-5",
     "claude-sonnet-5-5[1m]",
     "claude-opus-5-5",
     "claude-opus-5-5[1m]",
-    "claude-fable-5-1[1m]",
 )
 _SETTING = "availableModels"
 
